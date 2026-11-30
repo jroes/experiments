@@ -7,7 +7,7 @@ const bin = process.env.BIN || "target/release/elf-punch";
 const PORT = 8124;
 const DIR = "/tmp/elf-punch-test-kv";
 fs.rmSync(DIR, { recursive: true, force: true });
-const env = { PORT: String(PORT), WORLD_FILE: "/tmp/elf-punch-test-kv-world.json", KV_DIR: DIR, KV_VALUE_MAX: "200", KV_IP_WRITE_PER_MIN: "40", KV_NS_REQ_PER_MIN: "120", KV_NEW_NS_PER_DAY: "3" };
+const env = { PORT: String(PORT), WORLD_FILE: "/tmp/elf-punch-test-kv-world.json", KV_DIR: DIR, KV_VALUE_MAX: "200", KV_IP_WRITE_PER_MIN: "40", KV_NS_REQ_PER_MIN: "120", KV_NEW_NS_PER_DAY: "4" };
 let srv = spawn(bin, [], { env, stdio: "inherit" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const url = (p) => `http://localhost:${PORT}${p}`;
@@ -59,7 +59,28 @@ const raw = (text) => new Promise((res) => {
   r = await fetch(url("/kv/demo?keys=bad%20key")); assert.strictEqual(r.status, 400);
   assert.strictEqual((await (await fetch(url("/kv/never-written?keys=a,b"))).json()).values.a, undefined);
 
-  // new namespaces per day are capped for everyone (the server was started with a cap of 3: demo + two more)
+  // a namespace created with a key is private: only that key reads, lists or writes it
+  const KEY = "k7Jq2mX9hW4zTn8cVb3LpR6sYd1fGa5e";
+  const auth = { Authorization: "Bearer " + KEY };
+  assert.strictEqual((await put("/kv/vault/a", JSON.stringify("hello"), auth)).status, 201);
+  assert.strictEqual((await (await fetch(url("/kv/vault/a"), { headers: auth })).json()).value, "hello");
+  assert.deepStrictEqual((await (await fetch(url("/kv/vault"), { headers: auth })).json()).keys.map((k) => k.key), ["a"]);
+  for (const headers of [{}, { Authorization: "Bearer " + "x".repeat(40) }]) {
+    assert.strictEqual((await fetch(url("/kv/vault/a"), { headers })).status, 404, "a stranger sees nothing");
+    assert.deepStrictEqual((await (await fetch(url("/kv/vault?keys=a"), { headers })).json()).values, {});
+    assert.strictEqual((await fetch(url("/kv/vault"), { headers })).status, 404);
+    r = await put("/kv/vault/a", JSON.stringify("mine now"), headers);
+    assert.strictEqual(r.status, 403); assert.strictEqual((await r.json()).code, "private");
+    assert.strictEqual((await fetch(url("/kv/vault/a"), { method: "DELETE", headers })).status, 403);
+  }
+  // a public namespace cannot be made private afterwards, and a short key makes nothing
+  r = await put("/kv/demo/score", { pts: 99 }, auth);
+  assert.strictEqual(r.status, 403); assert.strictEqual((await r.json()).code, "not_private");
+  assert.strictEqual((await put("/kv/weak/a", 1, { Authorization: "Bearer short" })).status, 400);
+  // the preflight lets a page send the header
+  assert(/Authorization/.test(pre.headers.get("access-control-allow-headers")));
+
+  // new namespaces per day are capped for everyone (the server was started with a cap of 4: demo, vault + two more)
   assert.strictEqual((await put("/kv/dayone/k", 1)).status, 201);
   assert.strictEqual((await put("/kv/daytwo/k", 1)).status, 201);
   r = await put("/kv/daythree/k", 1);
@@ -100,6 +121,8 @@ const raw = (text) => new Promise((res) => {
   srv.kill(); await sleep(300);
   srv = spawn(bin, [], { env, stdio: "inherit" }); await sleep(300);
   assert.deepStrictEqual((await (await fetch(url("/kv/demo/score"))).json()).value, { pts: 13 });
+  assert.strictEqual((await fetch(url("/kv/vault/a"))).status, 404, "still private after a restart");
+  assert.strictEqual((await (await fetch(url("/kv/vault/a"), { headers: { Authorization: "Bearer k7Jq2mX9hW4zTn8cVb3LpR6sYd1fGa5e" } })).json()).value, "hello");
   r = await fetch(url("/kv/demo/run:1"), { method: "DELETE" });
   assert.deepStrictEqual(await r.json(), { deleted: true });
   assert.strictEqual((await fetch(url("/kv/demo/run:1"))).status, 404);

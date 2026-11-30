@@ -11,7 +11,7 @@
 //!
 //! To add a game: write a type that implements `Game` (see `clicker.rs`, 40 lines, and `tradewars.rs`), add it in `Lab::new`, and
 //! write its rules tests next to it. State must be JSON-able (`save`/`load`), and everything it reads from a request is untrusted.
-mod sha256;
+pub(crate) mod sha256;
 mod tradewars;
 #[cfg(test)]
 mod clicker;
