@@ -1,6 +1,7 @@
 //! Generic key/value storage for the other experiments: `/kv/<namespace>/<key>` holds one JSON value.
 //!
-//! No accounts and no secrets: anyone who knows a namespace can read and write it, so keep nothing private here.
+//! No accounts. A namespace is public by default: anyone who knows its name can read and write it. A namespace created with
+//! `Authorization: Bearer <key>` is private: only that key reads, lists or writes it afterwards (see `handle`).
 //! Every cap has a default and an environment variable (see `Limits`). Each namespace is one file in `KV_DIR`
 //! (default `/data/kv`, the Fly volume), rewritten with tmp + rename on every write, so a crash never leaves half a file.
 use std::collections::{BTreeMap, HashMap};
@@ -9,6 +10,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use crate::http::{err, json_str, limited, read_request, respond, Reply};
+use crate::lab::sha256::sha256_hex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Limits {
@@ -103,6 +105,8 @@ pub struct Req<'a> {
     pub body: &'a [u8],
     pub if_match: Option<&'a str>,
     pub if_none_match: Option<&'a str>,
+    /// the `Authorization` header, as sent
+    pub auth: Option<&'a str>,
     pub ip: &'a str,
 }
 
@@ -114,6 +118,24 @@ fn valid_ns(s: &str) -> bool {
     !s.is_empty() && s.len() <= 40 && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
 }
 
+/// The key inside `Authorization: Bearer <key>`. Long enough that guessing is hopeless, and plain visible ASCII.
+fn bearer(header: &str) -> Option<&str> {
+    let (scheme, key) = header.trim().split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| key.trim())
+}
+
+fn valid_secret(s: &str) -> bool {
+    (32..=200).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_graphic())
+}
+
+/// Compares two hashes without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Where a private namespace's key hash sits in its file. Not a valid key name, so it can never collide with data.
+const OWNER: &str = "$owner";
+
 fn valid_key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'))
 }
@@ -121,6 +143,8 @@ fn valid_key(s: &str) -> bool {
 pub struct Store {
     dir: PathBuf,
     ns: HashMap<String, BTreeMap<String, Entry>>,
+    /// private namespaces: name -> sha256 (hex) of the key that made it. The key itself is never stored.
+    owners: HashMap<String, String>,
     total: usize,
     seq: u64,
     lim: Limits,
@@ -144,7 +168,7 @@ impl Store {
     /// `now` is only used to rebuild today's count of new namespaces from the saved data, so the daily cap survives a restart
     /// (Fly stops an idle machine, and an in-memory counter would reset every time).
     pub fn open_at(dir: PathBuf, lim: Limits, now: u64) -> Store {
-        let mut s = Store { dir, ns: HashMap::new(), total: 0, seq: 0, lim, ips: HashMap::new(), nss: HashMap::new(), day: now / 86_400, day_new_ns: 0, last_sweep: now };
+        let mut s = Store { dir, ns: HashMap::new(), owners: HashMap::new(), total: 0, seq: 0, lim, ips: HashMap::new(), nss: HashMap::new(), day: now / 86_400, day_new_ns: 0, last_sweep: now };
         let _ = std::fs::create_dir_all(&s.dir);
         let Ok(rd) = std::fs::read_dir(&s.dir) else { return s };
         for f in rd.flatten() {
@@ -155,7 +179,9 @@ impl Store {
             let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
             let Some(obj) = doc.as_object() else { continue };
             let mut m = BTreeMap::new();
+            let mut owner = None;
             for (k, v) in obj {
+                if k == OWNER { owner = v["hash"].as_str().map(str::to_string); continue; }
                 let (Some(raw), Some(rev), Some(t)) = (v["raw"].as_str(), v["rev"].as_u64(), v["t"].as_u64()) else { continue };
                 let e = Entry { raw: raw.to_string(), rev, t };
                 s.total += size(k, &e);
@@ -163,7 +189,10 @@ impl Store {
                 m.insert(k.clone(), e);
             }
             if m.values().map(|e| e.t).min().is_some_and(|first| first / 86_400 == now / 86_400) { s.day_new_ns += 1; }
-            if !m.is_empty() { s.ns.insert(ns.to_string(), m); }
+            if !m.is_empty() {
+                if let Some(h) = owner { s.owners.insert(ns.to_string(), h); }
+                s.ns.insert(ns.to_string(), m);
+            }
         }
         s.sweep(now);
         s
@@ -180,15 +209,17 @@ impl Store {
         for name in dead {
             if let Some(m) = self.ns.remove(&name) {
                 self.total -= m.iter().map(|(k, e)| size(k, e)).sum::<usize>();
-                let _ = self.persist(&name, &BTreeMap::new());
+                self.owners.remove(&name);
+                let _ = self.persist(&name, &BTreeMap::new(), None);
             }
         }
     }
 
-    fn persist(&self, ns: &str, m: &BTreeMap<String, Entry>) -> bool {
+    fn persist(&self, ns: &str, m: &BTreeMap<String, Entry>, owner: Option<&str>) -> bool {
         let path = self.dir.join(format!("{ns}.json"));
         if m.is_empty() { return std::fs::remove_file(&path).is_ok() || !path.exists(); }
         let mut doc = serde_json::Map::new();
+        if let Some(h) = owner { doc.insert(OWNER.to_string(), serde_json::json!({"hash": h})); }
         for (k, e) in m {
             doc.insert(k.clone(), serde_json::json!({"raw": e.raw, "rev": e.rev, "t": e.t}));
         }
@@ -245,18 +276,53 @@ impl Store {
         let write = matches!(r.method, "PUT" | "DELETE");
         if !write && r.method != "GET" { return err(405, "method_not_allowed", "use GET, PUT or DELETE"); }
         if let Some(rl) = self.rate(r.ip, now, write) { return rl; }
+        // Private namespaces. `secret` is the caller's key, `mine` says it is the one that made this namespace, and `locked`
+        // says the namespace is private and the caller has not shown its key.
+        let secret = r.auth.and_then(bearer);
+        let mine = match (self.owners.get(ns), secret) {
+            (Some(hash), Some(key)) => same(hash, &sha256_hex(key)),
+            _ => false,
+        };
+        let locked = self.owners.contains_key(ns) && !mine;
+        if locked {
+            // Reads answer exactly as if nothing were there, so a private namespace's contents and key names never leak. Writes
+            // are refused. None of this counts against the namespace's own rate limit: a stranger must not be able to use it up.
+            return match (r.method, key) {
+                ("GET", Some(_)) => err(404, "not_found", "no such key"),
+                ("GET", None) => {
+                    if let Some(keys) = r.query.split('&').find_map(|p| p.strip_prefix("keys=")) { self.multi_get(ns, keys, now, false) }
+                    else if self.lim.allow_list { ok(r#"{"keys":[]}"#.into()) }
+                    else { err(404, "no_listing", "listing is turned off; read keys by name: /kv/<ns>/<key> or /kv/<ns>?keys=a,b") }
+                }
+                _ => err(403, "private", "this namespace is private; send its key as Authorization: Bearer <key>"),
+            };
+        }
+        if secret.is_some() && !mine && self.ns.contains_key(ns) {
+            // A key sent to a public namespace protects nothing. Say so instead of letting the caller think it does.
+            return err(403, "not_private", "this namespace already exists and is public; a namespace can only be made private when it is created");
+        }
         if let Some(rl) = self.rate_ns(ns, now, write) { return rl; }
         match (r.method, key) {
             ("GET", None) => {
-                if let Some(keys) = r.query.split('&').find_map(|p| p.strip_prefix("keys=")) { self.multi_get(ns, keys, now) }
-                else if self.lim.allow_list { self.list(ns, r.query) }
+                if let Some(keys) = r.query.split('&').find_map(|p| p.strip_prefix("keys=")) { self.multi_get(ns, keys, now, true) }
+                else if self.lim.allow_list || mine { self.list(ns, r.query) }
                 else { err(404, "no_listing", "listing is turned off; read keys by name: /kv/<ns>/<key> or /kv/<ns>?keys=a,b") }
             }
             ("GET", Some(k)) => match self.ns.get(ns).and_then(|m| m.get(k)) {
                 Some(e) => ok(format!(r#"{{"value":{},"rev":{},"t":{}}}"#, e.raw, e.rev, e.t)),
                 None => err(404, "not_found", "no such key"),
             },
-            ("PUT", Some(k)) => self.put(ns, k, r, now),
+            ("PUT", Some(k)) => {
+                // A key on the write that creates a namespace makes it private.
+                let claim = match secret {
+                    Some(key) if !mine => {
+                        if !valid_secret(key) { return err(400, "bad_secret", "the key is 32-200 visible ASCII characters, no spaces"); }
+                        Some(sha256_hex(key))
+                    }
+                    _ => None,
+                };
+                self.put(ns, k, r, now, claim)
+            }
             ("DELETE", Some(k)) => self.delete(ns, k),
             _ => err(405, "method_not_allowed", "PUT and DELETE need a key"),
         }
@@ -266,7 +332,7 @@ impl Store {
     /// discover keys: you have to already know their names.
     /// The reply also carries `now`, the server's clock, so a client can tell how long ago a key was written (`t`) without
     /// trusting its own clock: the games use it to show who is online.
-    fn multi_get(&self, ns: &str, keys: &str, now: u64) -> Reply {
+    fn multi_get(&self, ns: &str, keys: &str, now: u64, visible: bool) -> Reply {
         let names: Vec<&str> = keys.split(',').collect();
         if names.len() > MULTI_GET_MAX {
             return err(400, "too_many_keys", &format!("ask for at most {MULTI_GET_MAX} keys at a time"));
@@ -274,7 +340,7 @@ impl Store {
         if let Some(bad) = names.iter().find(|k| !valid_key(k)) {
             return err(400, "bad_key", &format!("key {} is not 1-100 chars of A-Z a-z 0-9 _ - . :", json_str(bad)));
         }
-        let m = self.ns.get(ns);
+        let m = self.ns.get(ns).filter(|_| visible);
         let mut out = format!(r#"{{"now":{now},"values":{{"#);
         let mut n = 0;
         let mut seen = std::collections::HashSet::new();
@@ -305,7 +371,8 @@ impl Store {
         ok(out)
     }
 
-    fn put(&mut self, ns: &str, key: &str, r: &Req, now: u64) -> Reply {
+    /// `claim` is the hash of the caller's key when this write may create a private namespace.
+    fn put(&mut self, ns: &str, key: &str, r: &Req, now: u64, claim: Option<String>) -> Reply {
         if r.body.len() > self.lim.value_max {
             return err(413, "too_large", &format!("value is over {} bytes", self.lim.value_max));
         }
@@ -343,10 +410,12 @@ impl Store {
         let (created, rev) = (cur.is_none(), self.seq);
         let mut next = self.ns.get(ns).cloned().unwrap_or_default();
         next.insert(key.to_string(), Entry { raw, rev, t: now });
-        if !self.persist(ns, &next) { return err(500, "write_failed", "could not save"); }
+        let owner = if is_new_ns { claim } else { self.owners.get(ns).cloned() };
+        if !self.persist(ns, &next, owner.as_deref()) { return err(500, "write_failed", "could not save"); }
         self.total = self.total - old_size + new_size;
         self.ns.insert(ns.to_string(), next);
         if is_new_ns {
+            if let Some(h) = owner { self.owners.insert(ns.to_string(), h); }
             if let Some(st) = self.ips.get_mut(r.ip) { st.new_ns += 1; }
             self.day_new_ns += 1;
         }
@@ -361,9 +430,10 @@ impl Store {
         let old_size = size(key, old);
         let mut next = m.clone();
         next.remove(key);
-        if !self.persist(ns, &next) { return err(500, "write_failed", "could not save"); }
+        if !self.persist(ns, &next, self.owners.get(ns).map(String::as_str)) { return err(500, "write_failed", "could not save"); }
         self.total -= old_size;
-        if next.is_empty() { self.ns.remove(ns); } else { self.ns.insert(ns.to_string(), next); }
+        // A namespace with no keys does not exist, private or not: its name is free again.
+        if next.is_empty() { self.ns.remove(ns); self.owners.remove(ns); } else { self.ns.insert(ns.to_string(), next); }
         ok(r#"{"deleted":true}"#.into())
     }
 }
@@ -388,7 +458,7 @@ pub fn serve(mut s: TcpStream) {
         return respond(&mut s, &Reply { status: 204, body: String::new(), retry_after: None });
     }
     let now = crate::http::now_secs();
-    let req = Req { method: &r.method, path: &r.path, query: &r.query, body: &r.body, if_match: r.header("if-match"), if_none_match: r.header("if-none-match"), ip: &r.ip };
+    let req = Req { method: &r.method, path: &r.path, query: &r.query, body: &r.body, if_match: r.header("if-match"), if_none_match: r.header("if-none-match"), auth: r.header("authorization"), ip: &r.ip };
     let rep = store.lock().unwrap().handle(&req, now);
     respond(&mut s, &rep);
 }
@@ -415,7 +485,15 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn call_h(s: &mut Store, method: &str, path: &str, body: &str, im: Option<&str>, inm: Option<&str>, ip: &str, now: u64) -> (u16, String) {
         let (p, q) = path.split_once('?').unwrap_or((path, ""));
-        let r = s.handle(&Req { method, path: p, query: q, body: body.as_bytes(), if_match: im, if_none_match: inm, ip }, now);
+        let r = s.handle(&Req { method, path: p, query: q, body: body.as_bytes(), if_match: im, if_none_match: inm, auth: None, ip }, now);
+        (r.status, r.body)
+    }
+    /// A request carrying `Authorization: Bearer <key>` (`key` empty: no header).
+    fn call_k(s: &mut Store, method: &str, path: &str, body: &str, key: &str, now: u64) -> (u16, String) {
+        let (p, q) = path.split_once('?').unwrap_or((path, ""));
+        let header = format!("Bearer {key}");
+        let auth = (!key.is_empty()).then_some(header.as_str());
+        let r = s.handle(&Req { method, path: p, query: q, body: body.as_bytes(), if_match: None, if_none_match: None, auth, ip: "9.9.9.9" }, now);
         (r.status, r.body)
     }
 
@@ -489,7 +567,7 @@ mod tests {
         let mut s = Store::open(d.clone(), l);
         assert_eq!(call_h(&mut s, "PUT", "/kv/a/k", "1", None, None, "A", 100).0, 201);
         assert_eq!(call_h(&mut s, "PUT", "/kv/a/k2", "1", None, None, "A", 100).0, 201);
-        let r = s.handle(&Req { method: "PUT", path: "/kv/a/k3", query: "", body: b"1", if_match: None, if_none_match: None, ip: "A" }, 101);
+        let r = s.handle(&Req { method: "PUT", path: "/kv/a/k3", query: "", body: b"1", if_match: None, if_none_match: None, auth: None, ip: "A" }, 101);
         assert_eq!(r.status, 429);
         assert!(r.retry_after.unwrap() >= 1);
         assert_eq!(call_h(&mut s, "PUT", "/kv/a/k3", "1", None, None, "B", 101).0, 201, "another address is unaffected");
@@ -555,7 +633,7 @@ mod tests {
         for (i, ip) in ["a", "b", "c", "d", "e"].iter().enumerate() {
             assert_eq!(call_h(&mut s, "GET", "/kv/busy/k", "", None, None, ip, 100 + i as u64).0, 404, "request {i}");
         }
-        let r = s.handle(&Req { method: "GET", path: "/kv/busy/k", query: "", body: b"", if_match: None, if_none_match: None, ip: "f" }, 106);
+        let r = s.handle(&Req { method: "GET", path: "/kv/busy/k", query: "", body: b"", if_match: None, if_none_match: None, auth: None, ip: "f" }, 106);
         assert_eq!(r.status, 429);
         assert!(r.body.contains("rate_limited") && r.body.contains("namespace"));
         let wait = r.retry_after.unwrap();
@@ -567,7 +645,7 @@ mod tests {
         // writes have a lower limit of their own, reads are not blocked by it
         let mut s = Store::open(tmp("nsrate2"), Limits { ns_req_per_min: 100, ns_write_per_min: 3, ..lim() });
         for i in 0..3 { assert_eq!(call_h(&mut s, "PUT", &format!("/kv/w/k{i}"), "1", None, None, "x", 10).0, 201); }
-        let blocked = s.handle(&Req { method: "PUT", path: "/kv/w/k9", query: "", body: b"1", if_match: None, if_none_match: None, ip: "y" }, 11);
+        let blocked = s.handle(&Req { method: "PUT", path: "/kv/w/k9", query: "", body: b"1", if_match: None, if_none_match: None, auth: None, ip: "y" }, 11);
         assert_eq!(blocked.status, 429);
         assert!(blocked.body.contains("writes"));
         assert_eq!(call_h(&mut s, "GET", "/kv/w/k0", "", None, None, "y", 11).0, 200);
@@ -581,7 +659,7 @@ mod tests {
         let day = 86_400 * 100;
         assert_eq!(call_h(&mut s, "PUT", "/kv/n1/k", "1", None, None, "A", day + 10).0, 201);
         assert_eq!(call_h(&mut s, "PUT", "/kv/n2/k", "1", None, None, "B", day + 20).0, 201);
-        let r = s.handle(&Req { method: "PUT", path: "/kv/n3/k", query: "", body: b"1", if_match: None, if_none_match: None, ip: "C" }, day + 30);
+        let r = s.handle(&Req { method: "PUT", path: "/kv/n3/k", query: "", body: b"1", if_match: None, if_none_match: None, auth: None, ip: "C" }, day + 30);
         assert_eq!(r.status, 429, "a third address still hits the day cap");
         assert!(r.body.contains("today"));
         // day + 30 is 30 seconds into the day, so almost the whole day is left
@@ -669,6 +747,92 @@ mod tests {
         // spec parsing: junk entries are ignored, good ones kept
         assert_eq!(parse_expire("sdo-:60, tmp-:7 ,bad,:5,x:0,UP:3,y:abc"), vec![("sdo-".to_string(), 60), ("tmp-".to_string(), 7)]);
         assert!(parse_expire("").is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    const KEY: &str = "k7Jq2mX9hW4zTn8cVb3LpR6sYd1fGa5e";
+    const OTHER: &str = "ZZZq2mX9hW4zTn8cVb3LpR6sYd1fGa5e";
+
+    #[test]
+    fn a_namespace_made_with_a_key_is_private() {
+        let d = tmp("private");
+        let mut s = Store::open(d.clone(), Limits { ns_keys: 10, ..lim() });
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", KEY, 1).0, 404, "reading before it exists is an ordinary miss");
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", r#""secret-a""#, KEY, 1).0, 201);
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/b", "2", KEY, 2).0, 201);
+        // the owner reads, overwrites and lists, even though listing is off on this server
+        assert!(call_k(&mut s, "GET", "/kv/vault/a", "", KEY, 3).1.contains("secret-a"));
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", r#""secret-a2""#, KEY, 3).0, 200);
+        let (st, body) = call_k(&mut s, "GET", "/kv/vault", "", KEY, 3);
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["keys"].as_array().unwrap().len(), 2);
+        assert!(call_k(&mut s, "GET", "/kv/vault?keys=a,b", "", KEY, 3).1.contains("secret-a2"));
+        // no key, or the wrong one: reads look exactly like a namespace that was never made
+        for key in ["", OTHER] {
+            assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", key, 4), call_k(&mut s, "GET", "/kv/never-made/a", "", key, 4), "key {key:?}");
+            assert_eq!(call_k(&mut s, "GET", "/kv/vault?keys=a,b", "", key, 4), call_k(&mut s, "GET", "/kv/never-made?keys=a,b", "", key, 4));
+            assert_eq!(call_k(&mut s, "GET", "/kv/vault", "", key, 4), call_k(&mut s, "GET", "/kv/never-made", "", key, 4));
+            // and writes are refused
+            let (st, body) = call_k(&mut s, "PUT", "/kv/vault/a", "0", key, 4);
+            assert_eq!(st, 403, "key {key:?}");
+            assert!(body.contains(r#""private""#) && !body.contains("secret"), "{body}");
+            assert_eq!(call_k(&mut s, "PUT", "/kv/vault/new", "0", key, 4).0, 403);
+            assert_eq!(call_k(&mut s, "DELETE", "/kv/vault/a", "", key, 4).0, 403);
+        }
+        assert!(call_k(&mut s, "GET", "/kv/vault/a", "", KEY, 5).1.contains("secret-a2"), "nothing above changed it");
+        // the scheme is case-insensitive, like any HTTP auth scheme
+        let lower = format!("bearer {KEY}");
+        let r = s.handle(&Req { method: "GET", path: "/kv/vault/a", query: "", body: b"", if_match: None, if_none_match: None, auth: Some(&lower), ip: "i" }, 5);
+        assert_eq!(r.status, 200);
+        // it is still private after a restart, and the file holds the hash, never the key
+        drop(s);
+        assert!(!std::fs::read_to_string(d.join("vault.json")).unwrap().contains(KEY));
+        let mut s = Store::open(d.clone(), Limits { ns_keys: 10, allow_list: true, ..lim() });
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", "", 6).0, 404);
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault", "", "", 6).1, r#"{"keys":[]}"#, "listing turned on for the server still shows a stranger nothing");
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", "0", "", 6).0, 403);
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault/b", "", KEY, 6).0, 200);
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/c", "3", KEY, 6).0, 201);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn privacy_is_decided_when_a_namespace_is_created() {
+        let d = tmp("claim");
+        let mut s = Store::open(d.clone(), lim());
+        // a public namespace cannot be taken over, and a key sent to it is refused instead of silently ignored
+        assert_eq!(call(&mut s, "PUT", "/kv/game/a", "1", 1).0, 201);
+        let (st, body) = call_k(&mut s, "PUT", "/kv/game/a", "2", KEY, 2);
+        assert_eq!(st, 403);
+        assert!(body.contains("not_private"));
+        assert_eq!(call_k(&mut s, "GET", "/kv/game/a", "", KEY, 2).0, 403);
+        assert!(call(&mut s, "GET", "/kv/game/a", "", 2).1.contains(r#""value":1"#), "still public and unchanged");
+        // a weak key is refused and makes nothing
+        assert_eq!(call_k(&mut s, "PUT", "/kv/weak/a", "1", "hunter2", 3).0, 400);
+        assert_eq!(call(&mut s, "GET", "/kv/weak/a", "", 3).0, 404);
+        // deleting the last key gives the name back, like any namespace
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", "1", KEY, 4).0, 201);
+        assert_eq!(call_k(&mut s, "DELETE", "/kv/vault/a", "", KEY, 5).1, r#"{"deleted":true}"#);
+        assert!(!d.join("vault.json").exists());
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", "9", OTHER, 6).0, 201, "someone else can make it now");
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", KEY, 6).0, 404, "and the first key no longer opens it");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn strangers_cannot_use_up_a_private_namespaces_rate_limit_and_expiry_forgets_the_owner() {
+        let d = tmp("privrate");
+        let day = 86_400u64;
+        let l = Limits { ns_req_per_min: 5, expire: vec![("tmp-".to_string(), 5)], ..lim() };
+        let mut s = Store::open_at(d.clone(), l, day);
+        assert_eq!(call_k(&mut s, "PUT", "/kv/vault/a", "1", KEY, day).0, 201);
+        for i in 0..50 { assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", "", day + 1).0, 404, "probe {i}"); }
+        assert_eq!(call_k(&mut s, "GET", "/kv/vault/a", "", KEY, day + 1).0, 200, "the owner is not locked out by the probing");
+        // an expired private namespace is gone for good: the name can be made again, by anyone
+        assert_eq!(call_k(&mut s, "PUT", "/kv/tmp-x/a", "1", KEY, day).0, 201);
+        assert_eq!(call_k(&mut s, "GET", "/kv/tmp-x/a", "", KEY, 8 * day).0, 404);
+        assert_eq!(call(&mut s, "PUT", "/kv/tmp-x/a", "2", 8 * day).0, 201);
+        assert_eq!(call(&mut s, "GET", "/kv/tmp-x/a", "", 8 * day).0, 200, "and it is public this time");
         let _ = std::fs::remove_dir_all(d);
     }
 }

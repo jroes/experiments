@@ -47,10 +47,10 @@ Keep it to one machine: both the world and the store are in that machine's memor
 
 ## Key/value store
 
-`/kv/<namespace>/<key>` holds one JSON value. **There are no accounts and no keys.** Anyone who knows a namespace can read,
-overwrite and delete it, so store nothing private, and treat what you read back as untrusted input. Pick a namespace per
-experiment, and give it a long random suffix when you want it to be hard to find: **the server will not list keys**, so a
-namespace name is the only way in. Per-namespace write keys would be the next step for an experiment that needs real protection.
+`/kv/<namespace>/<key>` holds one JSON value. **There are no accounts.** A namespace is public unless it was made private
+(below): anyone who knows its name can read, overwrite and delete it, so store nothing private in one, and treat what you read
+back as untrusted input. Pick a namespace per experiment, and give it a long random suffix when you want it to be hard to find:
+**the server will not list a public namespace's keys**, so its name is the only way in.
 
 | | |
 | --- | --- |
@@ -77,6 +77,24 @@ const { value, rev } = await (await fetch(`${KV}/best`)).json();
 ```
 
 Send `Content-Type: application/json` on a PUT from a browser; the preflight is answered for you.
+
+### Private namespaces
+
+Send `Authorization: Bearer <key>` on the write that creates a namespace and it is private from then on. Only that key reads,
+lists or writes it.
+
+- The key is yours to make up: 32 to 200 visible ASCII characters, no spaces. Use a long random one (`openssl rand -hex 32`).
+  The server saves its SHA-256, never the key, and cannot give it back. Lose it and the data stays locked.
+- With the key everything works as usual, and `GET /kv/<ns>` (with `?prefix=`) lists keys even though listing is off, up to 1,000.
+- Without the key, or with the wrong one, reads answer exactly like a namespace that does not exist (`404`, or no values), and
+  `PUT` / `DELETE` answer `403 private`. So a refused write does show the name is taken. It shows nothing else.
+- Privacy is decided at creation. Sending a key to a namespace that already exists and is public is `403 not_private`, and a key
+  that is too short is `400 bad_secret`.
+- A namespace with no keys does not exist. Delete its last key and the name is free again, for anyone.
+- Requests without the right key do not count against the namespace's own rate limit, only against the caller's address.
+- The server and its operator can still read what is stored. For data that should stay unreadable even then, encrypt it before
+  the PUT and store the ciphertext as a JSON string.
+- Never put a key in a page on GitHub Pages or anywhere else public. This is for clients that can keep a secret (an app, a script).
 
 ### Limits
 

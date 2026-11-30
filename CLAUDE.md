@@ -5,7 +5,7 @@ key/value store. Live at https://jroes.github.io/experiments/. Written for whoev
 
 ## Ground rules
 
-- **The repo is public. Never commit secrets.** No keys, tokens or private URLs. The KV store has no accounts on purpose.
+- **The repo is public. Never commit secrets.** No keys, tokens or private URLs. The KV store has no accounts on purpose. A private namespace's key (below) is a secret like any other.
 - **`main` is the default branch.** Pages (`.github/workflows/pages.yml`) and the Fly deploy (`deploy-elf-punch.yml`, only for changes under `elf-punch/**`) both run on pushes to `main`.
 - **Do not run `fly deploy` by hand and do not touch `FLY_API_TOKEN`.** Merging to `main` deploys. Keep the server a single machine: atomic create-only writes depend on it (see `verification/`).
 - Work on a branch, open a PR, wait for CI (`tests`, `tlc`, `elf-punch`), merge. The owner said merging is fine without asking.
@@ -73,7 +73,8 @@ server's clock. Nothing in the game depends on it. Polling is 3 s when someone e
 The preview cannot be tested from here: check it by sending a fresh link to yourself after a deploy (previews are cached).
 
 **Friends-only trust.** No accounts, so anyone who has a game's name can read and write it. Say so in the UI and docs. "Only the host can skip"
-is a convention, not a server rule. Per-game write keys would be the next step if that stops being acceptable.
+is a convention, not a server rule. The server can now make a namespace private (created with `Authorization: Bearer <key>`,
+see `elf-punch/README.md`), but a browser game cannot use that: a key in a public page is not a secret. It is for clients that can keep one.
 
 ## Tank Wars and the adventures
 
